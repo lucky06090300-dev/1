@@ -1,0 +1,23 @@
+{
+    "reserve": [
+        {"username": "xxxxxxxxxx",
+        "password": "xxxxxxxxx",
+        "time": ["21:00","22:00"],
+        "roomid":"3993",
+        "seatid":["111"],
+        "daysofweek": ["Monday" , "Tuesday", "Wednesday", "Thursday", "Friday"]
+    }
+    ],
+    "engine": [
+        {"username": "",
+        "password": "",
+        "deptIdEnc": "35487b167fcf77fc",
+        "seatId": "4127",
+        "roomid": "12936",
+        "seatNum": ["080","081","082","083","084","085","086","087","088","089",
+                    "090","091","092","093","094","095","096","097","098","099","100"],
+        "time": ["08:00","21:30"],
+        "daysofweek": ["Monday" , "Tuesday", "Wednesday", "Thursday", "Friday"]
+    }
+    ]
+}
