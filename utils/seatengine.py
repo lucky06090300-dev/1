@@ -1,0 +1,287 @@
+import base64
+import json
+import logging
+import os
+import re
+import time
+
+from utils import verify_param
+from utils.reserve import reserve
+
+
+def time_to_ms(hhmm):
+    """把 '08:00' 转成接口要的毫秒数（28800000）"""
+    hour, minute = hhmm.split(":")
+    return (int(hour) * 3600 + int(minute) * 60) * 1000
+
+
+def ms_to_time(ms):
+    total_minute = ms // 60000
+    return "%02d:%02d" % (total_minute // 60, total_minute % 60)
+
+
+class seat_engine(reserve):
+    """超星 seatengine（新版座位引擎）预约客户端"""
+
+    def __init__(
+        self, dept_id_enc, engine_seat_id, sleep_time=0.2, max_attempt=20, use_ocr=True
+    ):
+        super(seat_engine, self).__init__(sleep_time=sleep_time, max_attempt=max_attempt)
+        self.dept_id_enc = dept_id_enc
+        self.engine_seat_id = engine_seat_id
+        self.use_ocr = use_ocr
+        self._ocr = None
+        self.base = "https://office.chaoxing.com"
+        self.select_url = self.base + (
+            "/front/third/apps/seatengine/select?id={}&day={}&backLevel={}"
+            "&seatId={}&fidEnc={}&wfwEngineEnc="
+        )
+
+    # ---------- 查询 ----------
+    def login(self, username, password):
+        """登录成功后把 Host 头切回 office，父类登录走的是 passport2"""
+        ok, msg = super(seat_engine, self).login(username, password)
+        self.requests.headers.update({"Host": "office.chaoxing.com"})
+        return ok, msg
+
+    def rooms(self, day):
+        params = {
+            "time": "",
+            "cpage": 1,
+            "pageSize": 100,
+            "firstLevelName": "",
+            "secondLevelName": "",
+            "thirdLevelName": "",
+            "day": day,
+            "deptIdEnc": self.dept_id_enc,
+            "seatId": self.engine_seat_id,
+        }
+        r = self.requests.get(
+            self.base + "/data/apps/seatengine/room/list", params=params
+        )
+        return r.json().get("data", {}).get("seatRoomList", []) or []
+
+    def used_seats(self, room_id, day, start_ms, end_ms):
+        params = {
+            "seatId": self.engine_seat_id,
+            "roomId": room_id,
+            "startTime": start_ms,
+            "endTime": end_ms,
+            "day": day,
+        }
+        r = self.requests.post(
+            self.base + "/data/apps/seatengine/getusedseatnums", data=params
+        )
+        return r.json()
+
+    def _submit_enc(self, room_id, day, back_level=2):
+        """选座页里的签名盐值，形如 md5_uid。续约走 backLevel=1（和 App 的 reReserve 一致）"""
+        url = self.select_url.format(
+            room_id, day, back_level, self.engine_seat_id, self.dept_id_enc
+        )
+        html = self.requests.get(url).content.decode("utf-8", "ignore")
+        m = re.search(r'id="submit_enc"\s+value="(.*?)"', html)
+        if not m:
+            logging.error("选座页里没找到 submit_enc，可能登录失效或区域不可预约")
+            return ""
+        return m.group(1)
+
+    # ---------- 验证码 ----------
+    def captcha_image(self, room_id):
+        r = self.requests.get(
+            self.base + "/data/apps/seatengine/captcha",
+            params={"roomId": room_id, "seatId": self.engine_seat_id},
+        )
+        data = r.json().get("data") or {}
+        url = data.get("captchaUrl", "")
+        if not url.startswith("data:image"):
+            return None
+        return base64.b64decode(url.split(",", 1)[1])
+
+    def ask_captcha(self, room_id):
+        """把验证码图存到本地并打开，等用户手输"""
+        img = self.captcha_image(room_id)
+        if not img:
+            logging.warning("没取到验证码图片，按空验证码提交")
+            return ""
+        path = os.path.join(os.environ.get("TEMP", "."), "seat_captcha.jpg")
+        with open(path, "wb") as f:
+            f.write(img)
+        logging.info("验证码已保存：%s" % path)
+        try:
+            os.startfile(path)  # 自动弹窗打开
+        except Exception:
+            pass
+        return input("请输入验证码（看图输入，回车跳过）: ").strip()
+
+    def ocr(self, img):
+        """用 ddddocr 自动识别验证码"""
+        if self._ocr is None:
+            import ddddocr
+
+            self._ocr = ddddocr.DdddOcr(show_ad=False)
+        return self._ocr.classification(img).strip()
+
+    def solve_captcha(self, room_id):
+        """优先自动识别，失败或识别不出时退回手动输入"""
+        img = self.captcha_image(room_id)
+        if not img:
+            logging.warning("没取到验证码图片，按空验证码提交")
+            return ""
+        if self.use_ocr:
+            text = ""
+            # 验证码固定 4 位，长度不对说明识别漏字，直接换一张重识
+            for _ in range(5):
+                try:
+                    text = self.ocr(img)
+                except ImportError:
+                    logging.warning("没装 ddddocr，转手动输入：pip install ddddocr")
+                    break
+                except Exception as e:
+                    logging.warning("识别出错(%s)" % e)
+                    break
+                if len(text) == 4:
+                    logging.info("验证码自动识别为 %s" % text)
+                    return text
+                logging.info("识别结果 %r 位数不对，换一张再试" % text)
+                img = self.captcha_image(room_id)
+                if not img:
+                    break
+            if text:
+                logging.info("验证码按 %s 提交" % text)
+                return text
+        path = os.path.join(os.environ.get("TEMP", "."), "seat_captcha.jpg")
+        with open(path, "wb") as f:
+            f.write(img)
+        try:
+            os.startfile(path)
+        except Exception:
+            pass
+        return input("请输入验证码（看图输入，回车跳过）: ").strip()
+
+    # ---------- 提交 ----------
+    def submit(self, room_id, day, seat_num, start_ms, end_ms, back_level=2):
+        enc_value = self._submit_enc(room_id, day, back_level)
+        if not enc_value:
+            return False, "取签名盐失败"
+        captcha = self.solve_captcha(room_id)
+        payload = {
+            "roomId": int(room_id),
+            "day": day,
+            "startTime": start_ms,
+            "endTime": end_ms,
+            "seatNum": seat_num,
+            "captcha": captcha,
+            "wyToken": "",
+            "wfwEngineEnc": "",
+        }
+        params = dict(payload)
+        params["enc"] = verify_param(payload, enc_value)
+        r = self.requests.post(self.base + "/data/apps/seatengine/submit", data=params)
+        result = r.json()
+        logging.info(
+            "submit -> success=%s msg=%s" % (result.get("success"), result.get("msg"))
+        )
+        return bool(result.get("success")), result.get("msg", "")
+
+    def reserve_seat(self, room_id, seat_nums, day, times):
+        """反复重试直到抢到；每次都用新的验证码和新的签名盐"""
+        start_ms, end_ms = time_to_ms(times[0]), time_to_ms(times[1])
+        for attempt in range(1, self.max_attempt + 1):
+            for seat in seat_nums:
+                logging.info(
+                    "第 %d 次尝试 %s %s~%s" % (attempt, seat, times[0], times[1])
+                )
+                ok, msg = self.submit(room_id, day, seat, start_ms, end_ms)
+                if ok:
+                    logging.info("预约成功：%s %s" % (seat, times))
+                    return True
+                logging.info("失败原因：%s" % msg)
+                if "验证码" in msg or "验证" in msg:
+                    continue
+                time.sleep(self.sleep_time)
+        return False
+
+    # ---------- 先约 4 小时，再续约到全天 ----------
+    # 学校规则（河南牧业经济学院 4层东）：
+    #   首约单次最多 4 小时；14:00 是时段分界，跨 14:00 的区间一律被拒；
+    #   14:00 以前靠"续约"(backLevel=1) 往后接，14:00 以后另起一单(backLevel=2) 约同一座位。
+    SLOT_BOUNDARY = "14:00"
+
+    def build_blocks(self, times, block_hours=4):
+        """把 08:00~21:30 切成每块 ≤4 小时、且不跨 14:00 分界的若干块"""
+        start_ms = time_to_ms(times[0])
+        end_ms = time_to_ms(times[1])
+        step = int(block_hours * 3600 * 1000)
+        boundary_ms = time_to_ms(self.SLOT_BOUNDARY)
+        points = [start_ms, end_ms]
+        if start_ms < boundary_ms < end_ms:
+            points.append(boundary_ms)
+        points.sort()
+        blocks = []
+        for a, b in zip(points, points[1:]):
+            cur = a
+            while cur < b:
+                nxt = min(cur + step, b)
+                blocks.append((cur, nxt))
+                cur = nxt
+        return blocks
+
+    def _range_text(self, start_ms, end_ms):
+        return "%s~%s" % (ms_to_time(start_ms), ms_to_time(end_ms))
+
+    def reserve_day(self, room_id, seat_nums, day, times, block_hours=4):
+        """先抢第一块（4 小时），再续约到 14:00，最后 14:00 以后另起一单到闭馆"""
+        blocks = self.build_blocks(times, block_hours)
+        if not blocks:
+            logging.error("时间段配置有误：%s" % (times,))
+            return False
+        boundary_ms = time_to_ms(self.SLOT_BOUNDARY)
+
+        # 1) 首约：多座位按顺序试第一块
+        booked = None
+        for attempt in range(1, self.max_attempt + 1):
+            for seat in seat_nums:
+                logging.info(
+                    "首约第 %d 次 %s %s" % (attempt, seat, self._range_text(*blocks[0]))
+                )
+                ok, msg = self.submit(room_id, day, seat, blocks[0][0], blocks[0][1], 2)
+                if ok:
+                    booked = seat
+                    logging.info("首约成功：%s %s" % (seat, self._range_text(*blocks[0])))
+                    break
+                logging.info("首约失败原因：%s" % msg)
+                if "取签名盐失败" in msg:
+                    return False
+                time.sleep(self.sleep_time)
+            if booked:
+                break
+        if not booked:
+            return False
+
+        # 2) 往后接：14:00 前走续约，14:00 后另起一单
+        for start_ms, end_ms in blocks[1:]:
+            rng = self._range_text(start_ms, end_ms)
+            new_order = start_ms >= boundary_ms
+            modes = [(2, "新预约")] if new_order else [(1, "续约"), (2, "新预约")]
+            done = False
+            for retry in range(1, 4):
+                for back_level, label in modes:
+                    ok, msg = self.submit(
+                        room_id, day, booked, start_ms, end_ms, back_level
+                    )
+                    if ok:
+                        logging.info("%s成功：%s %s" % (label, booked, rng))
+                        done = True
+                        break
+                    logging.info("%s失败(%s)原因：%s" % (label, rng, msg))
+                if done:
+                    break
+                if "验证码" in msg or "验证" in msg:
+                    continue
+                break
+            if not done:
+                logging.info("在 %s 停下，已保住到 %s" % (rng, booked))
+                break
+            time.sleep(self.sleep_time)
+        return True
