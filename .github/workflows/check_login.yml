@@ -1,0 +1,40 @@
+name: check_login
+
+# 只做一次快速自检（1 分钟内结束）：装依赖 → 登录 → 尝试取一次签名盐
+# 用来确认账号密码 / Secrets 是否配对，不参与抢座
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: install dependency
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libgl1 libglib2.0-0
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: check
+        env:
+          USERNAMES: ${{ secrets.USERNAMES }}
+          PASSWORDS: ${{ secrets.PASSWORDS }}
+        run: |
+          python -c "
+          import json, main
+          main.STARTTIME = ''
+          main.ENDTIME = '23:59:59'
+          main.MAX_ROUND = 1
+          main.MAX_ATTEMPT = 1
+          cfg = json.load(open('config.example.json', encoding='utf-8'))['engine']
+          main.engine(cfg, True)
+          "
