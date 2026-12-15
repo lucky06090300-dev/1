@@ -1,0 +1,33 @@
+name: auto_Reserve
+
+# 周一~周五 北京时间 05:58（UTC 21:58 前一天）
+# 注意：GitHub 的 schedule 触发常有 5~20 分钟延迟，抢 06:00 的号会晚到
+on:
+  schedule:
+    - cron: "58 21 * * 0,1,2,3,4"
+  workflow_dispatch:
+
+jobs:
+  reserve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: install dependency
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y libgl1 libglib2.0-0
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: run engine
+        env:
+          USERNAMES: ${{ secrets.USERNAMES }}
+          PASSWORDS: ${{ secrets.PASSWORDS }}
+        run: python main.py -m engine --action
