@@ -2,7 +2,9 @@ import json
 import time
 import argparse
 import os
+import re
 import logging
+from datetime import timedelta
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -20,6 +22,49 @@ def get_current_time():
 
 def get_current_dayofweek():
     return now_cst().strftime("%A")
+
+
+# ---------- 手机手动触发（GitHub Actions workflow_dispatch）用的环境变量 ----------
+def _env(name, default=""):
+    value = os.environ.get(name)
+    return (value if value is not None else default).strip()
+
+
+def _is_dispatch():
+    """只有手机上点「Run workflow」手动触发时，才读这些覆盖参数"""
+    return _env("EVENT_NAME") == "workflow_dispatch"
+
+
+def _flag(name, default=False):
+    value = _env(name).lower()
+    if not value:
+        return default
+    return value in ("1", "true", "yes", "on", "y")
+
+
+def _hhmm(text, fallback):
+    """把手机上手输的 8:00 / 08:00:00 统一成 HH:MM，非法就用默认值"""
+    match = re.match(r"^(\d{1,2})[:：](\d{2})(?:[:：]\d{2})?$", text or "")
+    if not match:
+        return fallback
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return fallback
+    return "%02d:%02d" % (hour, minute)
+
+
+def _seat_list(text):
+    """把 '85, 086 087' 解析成 ['085','086','087']，统一 3 位补零"""
+    parts = [p for p in re.split(r"[,，、;；\s]+", text or "") if p]
+    nums = []
+    for part in parts:
+        if part.isdigit():
+            num = part.zfill(3) if len(part) <= 3 else part
+            if num not in nums:
+                nums.append(num)
+        else:
+            logging.warning("座位号 %r 不是纯数字，忽略" % part)
+    return nums
 
 
 SLEEPTIME = 0.2  # 每次抢座的间隔
@@ -141,8 +186,22 @@ def debug(users, action=False):
 
 def engine(users, action=False):
     """新版 seatengine 预约：不抓 token，直接走 seatengine/submit"""
+    dispatch = _is_dispatch()
+    next_day = _flag("NEXT_DAY", RESERVE_NEXT_DAY) if dispatch else RESERVE_NEXT_DAY
+    if dispatch:
+        raw_start = _env("START_AT")
+        start_at = _hhmm(raw_start, "") if raw_start else ""
+        if start_at:
+            start_at = start_at + ":00"
+        end_at = "23:59:59"  # 手动触发不受 06:00~07:01 这个抢号窗口限制
+        force = _flag("FORCE", False)
+    else:
+        start_at = STARTTIME
+        end_at = ENDTIME
+        force = False
     logging.info(
-        "engine 模式启动，ENABLE_OCR: %s, ENDTIME: %s" % (ENABLE_OCR, ENDTIME)
+        "engine 模式启动，ENABLE_OCR: %s, ENDTIME: %s%s"
+        % (ENABLE_OCR, end_at, "（手机手动触发）" if dispatch else "")
     )
     pending = []
     usernames, passwords = (None, None)
@@ -160,10 +219,32 @@ def engine(users, action=False):
             username = parts_u[idx].strip()
             password = parts_p[idx].strip()
             user["username"] = username  # 只为了日志能脱敏显示真实账号
-        if get_current_dayofweek() not in user["daysofweek"]:
+        if dispatch:
+            # 手机上填的座位号 / 时段，覆盖仓库里的默认值
+            seat_text = _env("SEAT_NUM")
+            if seat_text:
+                nums = _seat_list(seat_text)
+                if nums:
+                    user["seatNum"] = nums
+                else:
+                    logging.warning("座位号 %r 解析不出来，改用默认" % seat_text)
+            t_start, t_end = _env("TIME_START"), _env("TIME_END")
+            if t_start or t_end:
+                current = list(user["time"])
+                low = _hhmm(t_start, current[0]) if t_start else current[0]
+                high = _hhmm(t_end, current[-1]) if t_end else current[-1]
+                user["time"] = [low, high]
+            logging.info(
+                "本次参数：座位 %s，时段 %s~%s"
+                % ("/".join(user["seatNum"]), user["time"][0], user["time"][1])
+            )
+        weekday_used = (
+            now_cst() + timedelta(days=1 if next_day else 0)
+        ).strftime("%A")
+        if weekday_used not in user["daysofweek"] and not force:
             logging.info("%s 今天不在预约日里，跳过" % mask(user["username"]))
             continue
-        day = get_date(1 if RESERVE_NEXT_DAY else 0)
+        day = get_date(1 if next_day else 0)
         seat_nums = user["seatNum"]
         if type(seat_nums) == str:
             seat_nums = [seat_nums]
@@ -182,12 +263,12 @@ def engine(users, action=False):
         pending.append((s, user, seat_nums, day))
 
     # 到了放号时间就一直重试，直到成功或超过 ENDTIME
-    if STARTTIME and get_current_time() < STARTTIME:
-        logging.info("等待到 %s 开始抢座" % STARTTIME)
-        while get_current_time() < STARTTIME:
+    if start_at and get_current_time() < start_at:
+        logging.info("等待到 %s 开始抢座" % start_at)
+        while get_current_time() < start_at:
             time.sleep(1)
     attempt_times = 0
-    while pending and attempt_times < MAX_ROUND and get_current_time() < ENDTIME:
+    while pending and attempt_times < MAX_ROUND and get_current_time() < end_at:
         attempt_times += 1
         logging.info(
             "第 %d/%d 轮抢座，当前 %s" % (attempt_times, MAX_ROUND, get_current_time())
