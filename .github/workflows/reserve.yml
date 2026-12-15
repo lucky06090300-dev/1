@@ -1,11 +1,37 @@
 name: auto_Reserve
 
-# 周一~周五 北京时间 05:58（UTC 21:58 前一天）
+# 自动：周一~周五 北京时间 05:58（UTC 21:58 前一天）
 # 注意：GitHub 的 schedule 触发常有 5~20 分钟延迟，抢 06:00 的号会晚到
+# 手动：手机 GitHub App -> Actions -> auto_Reserve -> Run workflow，可临时指定座位号/时段
 on:
   schedule:
     - cron: "58 21 * * 0,1,2,3,4"
   workflow_dispatch:
+    inputs:
+      seat_num:
+        description: "座位号：单个填 085；多个用逗号隔开 080,085,090；留空=用仓库默认（080~100）"
+        required: false
+        default: ""
+      time_start:
+        description: "开始时间 HH:MM，留空=08:00"
+        required: false
+        default: ""
+      time_end:
+        description: "结束时间 HH:MM，留空=21:30"
+        required: false
+        default: ""
+      start_at:
+        description: "等到几点开抢 HH:MM（北京时间），留空=立刻开抢"
+        required: false
+        default: ""
+      next_day:
+        description: "约明天的座位（true/false），留空=约今天"
+        required: false
+        default: ""
+      force:
+        description: "忽略星期限制强行跑（true/false），留空=按配置只跑周一到周五"
+        required: false
+        default: ""
 
 jobs:
   reserve:
@@ -30,4 +56,11 @@ jobs:
         env:
           USERNAMES: ${{ secrets.USERNAMES }}
           PASSWORDS: ${{ secrets.PASSWORDS }}
+          EVENT_NAME: ${{ github.event_name }}
+          SEAT_NUM: ${{ inputs.seat_num }}
+          TIME_START: ${{ inputs.time_start }}
+          TIME_END: ${{ inputs.time_end }}
+          START_AT: ${{ inputs.start_at }}
+          NEXT_DAY: ${{ inputs.next_day }}
+          FORCE: ${{ inputs.force }}
         run: python main.py -m engine --action
