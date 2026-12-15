@@ -1,0 +1,258 @@
+import json
+import time
+import argparse
+import os
+import logging
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+
+from utils import reserve, get_user_credentials
+from utils.seatengine import seat_engine
+from utils.reserve import now_cst, get_date, mask
+
+
+def get_current_time():
+    return now_cst().strftime("%H:%M:%S")
+
+
+def get_current_dayofweek():
+    return now_cst().strftime("%A")
+
+
+SLEEPTIME = 0.2  # 每次抢座的间隔
+ENDTIME = "07:01:00"  # 根据学校的预约座位时间+1min即可
+
+ENABLE_SLIDER = True  # 是否有滑块验证
+MAX_ATTEMPT = 5  # 每个座位最大尝试次数
+RESERVE_NEXT_DAY = False  # 预约明天而不是今天的
+ENABLE_OCR = True  # seatengine 模式：True 自动识别验证码，False 手动输入
+STARTTIME = "06:00:00"  # engine 模式：等到这个时刻才开始抢，留空则立即开始
+MAX_ROUND = 20  # engine 模式：最多抢多少轮，防止无限重试
+
+
+def login_and_reserve(users, usernames, passwords, action, success_list=None):
+    logging.info(
+        f"Global settings: \nSLEEPTIME: {SLEEPTIME}\nENDTIME: {ENDTIME}\nENABLE_SLIDER: {ENABLE_SLIDER}\nRESERVE_NEXT_DAY: {RESERVE_NEXT_DAY}"
+    )
+    if action and len(usernames.split(",")) != len(users):
+        raise Exception("user number should match the number of config")
+    if success_list is None:
+        success_list = [False] * len(users)
+    current_dayofweek = get_current_dayofweek()
+    for index, user in enumerate(users):
+        username, password, times, roomid, seatid, daysofweek = user.values()
+        if action:
+            username, password = (
+                usernames.split(",")[index],
+                passwords.split(",")[index],
+            )
+        if current_dayofweek not in daysofweek:
+            logging.info("Today not set to reserve")
+            continue
+        if not success_list[index]:
+            logging.info(
+                f"----------- {mask(username)} -- {times} -- {seatid} try -----------"
+            )
+            s = reserve(
+                sleep_time=SLEEPTIME,
+                max_attempt=MAX_ATTEMPT,
+                enable_slider=ENABLE_SLIDER,
+                reserve_next_day=RESERVE_NEXT_DAY,
+            )
+            s.get_login_status()
+            ok, msg = s.login(username, password)
+            if not ok:
+                logging.error(f"LOGIN FAILED: {msg}")
+                continue
+            s.requests.headers.update({"Host": "office.chaoxing.com"})
+            suc = s.submit(times, roomid, seatid, action)
+            success_list[index] = suc
+    return success_list
+
+
+def main(users, action=False):
+    current_time = get_current_time()
+    logging.info(f"start time {current_time}, action {'on' if action else 'off'}")
+    attempt_times = 0
+    usernames, passwords = None, None
+    if action:
+        usernames, passwords = get_user_credentials(action)
+    success_list = None
+    current_dayofweek = get_current_dayofweek()
+    today_reservation_num = sum(
+        1 for d in users if current_dayofweek in d.get("daysofweek")
+    )
+    while current_time < ENDTIME:
+        attempt_times += 1
+        success_list = login_and_reserve(
+            users, usernames, passwords, action, success_list
+        )
+        print(
+            f"attempt time {attempt_times}, time now {current_time}, success list {success_list}"
+        )
+        current_time = get_current_time()
+        if sum(success_list) == today_reservation_num:
+            print(f"reserved successfully!")
+            return
+
+
+def debug(users, action=False):
+    logging.info(
+        f"Global settings: \nSLEEPTIME: {SLEEPTIME}\nENDTIME: {ENDTIME}\nENABLE_SLIDER: {ENABLE_SLIDER}\nRESERVE_NEXT_DAY: {RESERVE_NEXT_DAY}"
+    )
+    logging.info(f" Debug Mode start! , action {'on' if action else 'off'}")
+    if action:
+        usernames, passwords = get_user_credentials(action)
+    current_dayofweek = get_current_dayofweek()
+    for index, user in enumerate(users):
+        username, password, times, roomid, seatid, daysofweek = user.values()
+        if type(seatid) == str:
+            seatid = [seatid]
+        if action:
+            username, password = (
+                usernames.split(",")[index],
+                passwords.split(",")[index],
+            )
+        if current_dayofweek not in daysofweek:
+            logging.info("Today not set to reserve")
+            continue
+        logging.info(
+            f"----------- {mask(username)} -- {times} -- {seatid} try -----------"
+        )
+        s = reserve(
+            sleep_time=SLEEPTIME,
+            max_attempt=MAX_ATTEMPT,
+            enable_slider=ENABLE_SLIDER,
+            reserve_next_day=RESERVE_NEXT_DAY,
+        )
+        s.get_login_status()
+        ok, msg = s.login(username, password)
+        if not ok:
+            logging.error(f"LOGIN FAILED: {msg}")
+            return
+        s.requests.headers.update({"Host": "office.chaoxing.com"})
+        suc = s.submit(times, roomid, seatid, action)
+        if suc:
+            return
+
+
+def engine(users, action=False):
+    """新版 seatengine 预约：不抓 token，直接走 seatengine/submit"""
+    logging.info(
+        "engine 模式启动，ENABLE_OCR: %s, ENDTIME: %s" % (ENABLE_OCR, ENDTIME)
+    )
+    pending = []
+    usernames, passwords = (None, None)
+    if action:
+        # GitHub Actions 场景：账号密码从 repository secrets 注入，不落仓库
+        usernames, passwords = get_user_credentials(action)
+    for idx, user in enumerate(users):
+        username, password = user["username"], user["password"]
+        if action and usernames:
+            parts_u = usernames.split(",")
+            parts_p = passwords.split(",")
+            if idx >= len(parts_u) or idx >= len(parts_p):
+                logging.error("secrets 里账号数量不够，跳过第 %d 个" % (idx + 1))
+                continue
+            username = parts_u[idx].strip()
+            password = parts_p[idx].strip()
+            user["username"] = username  # 只为了日志能脱敏显示真实账号
+        if get_current_dayofweek() not in user["daysofweek"]:
+            logging.info("%s 今天不在预约日里，跳过" % mask(user["username"]))
+            continue
+        day = get_date(1 if RESERVE_NEXT_DAY else 0)
+        seat_nums = user["seatNum"]
+        if type(seat_nums) == str:
+            seat_nums = [seat_nums]
+        s = seat_engine(
+            dept_id_enc=user["deptIdEnc"],
+            engine_seat_id=user["seatId"],
+            sleep_time=SLEEPTIME,
+            max_attempt=MAX_ATTEMPT,
+            use_ocr=ENABLE_OCR,
+        )
+        s.get_login_status()
+        ok, msg = s.login(username, password)
+        if not ok:
+            logging.error("LOGIN FAILED: %s" % msg)
+            continue
+        pending.append((s, user, seat_nums, day))
+
+    # 到了放号时间就一直重试，直到成功或超过 ENDTIME
+    if STARTTIME and get_current_time() < STARTTIME:
+        logging.info("等待到 %s 开始抢座" % STARTTIME)
+        while get_current_time() < STARTTIME:
+            time.sleep(1)
+    attempt_times = 0
+    while pending and attempt_times < MAX_ROUND and get_current_time() < ENDTIME:
+        attempt_times += 1
+        logging.info(
+            "第 %d/%d 轮抢座，当前 %s" % (attempt_times, MAX_ROUND, get_current_time())
+        )
+        still = []
+        for s, user, seat_nums, day in pending:
+            if s.reserve_day(
+                room_id=user["roomid"], seat_nums=seat_nums, day=day, times=user["time"]
+            ):
+                logging.info("%s 预约成功" % mask(user["username"]))
+            else:
+                still.append((s, user, seat_nums, day))
+        pending = still
+        if pending:
+            time.sleep(SLEEPTIME)
+    if pending and attempt_times >= MAX_ROUND:
+        logging.info("已跑满 %d 轮仍未抢到，停止" % MAX_ROUND)
+    logging.info("engine 模式结束，未成功 %d 个" % len(pending))
+
+
+def get_roomid(args1, args2):
+    username = input("请输入用户名：")
+    password = input("请输入密码：")
+    s = reserve(
+        sleep_time=SLEEPTIME,
+        max_attempt=MAX_ATTEMPT,
+        enable_slider=ENABLE_SLIDER,
+        reserve_next_day=RESERVE_NEXT_DAY,
+    )
+    s.get_login_status()
+    ok, msg = s.login(username=username, password=password)
+    if not ok:
+        logging.error(f"LOGIN FAILED: {msg}")
+        return
+    s.requests.headers.update({"Host": "office.chaoxing.com"})
+    encode = input("请输入deptldEnc：")
+    s.roomid(encode)
+
+
+if __name__ == "__main__":
+    config_path = os.path.join(os.path.dirname(__file__), "config.json")
+    parser = argparse.ArgumentParser(prog="Chao Xing seat auto reserve")
+    parser.add_argument("-u", "--user", default=config_path, help="user config file")
+    parser.add_argument(
+        "-m",
+        "--method",
+        default="reserve",
+        choices=["reserve", "debug", "room", "engine"],
+        help="for debug",
+    )
+    parser.add_argument(
+        "-a",
+        "--action",
+        action="store_true",
+        help="use --action to enable in github action",
+    )
+    args = parser.parse_args()
+    func_dict = {"reserve": main, "debug": debug, "room": get_roomid, "engine": engine}
+    if not os.path.exists(args.user):
+        # 仓库里只有 config.example.json（不含账号密码），本地才用 config.json
+        example = os.path.join(os.path.dirname(__file__), "config.example.json")
+        if os.path.exists(example):
+            logging.info("没有 config.json，改用 config.example.json")
+            args.user = example
+    with open(args.user, "r", encoding="utf-8") as data:
+        config_data = json.load(data)
+    config_key = "engine" if args.method == "engine" else "reserve"
+    func_dict[args.method](config_data[config_key], args.action)
