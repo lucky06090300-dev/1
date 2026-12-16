@@ -226,6 +226,58 @@ class seat_engine(reserve):
     #   首约单次最多 4 小时；14:00 是时段分界，跨 14:00 的区间一律被拒；
     #   14:00 以前靠"续约"(backLevel=1) 往后接，14:00 以后另起一单(backLevel=2) 约同一座位。
     SLOT_BOUNDARY = "14:00"
+    CLOSE_TIME = "21:30"
+
+    def _try_block(self, room_id, seat, day, start_ms, end_ms, renew_first=False):
+        """一段一段往后约：先试"新预约"（backLevel=2），失败再试"续约"（backLevel=1）"""
+        rng = self._range_text(start_ms, end_ms)
+        modes = [(1, "续约"), (2, "新预约")] if renew_first else [(2, "新预约"), (1, "续约")]
+        last = ""
+        for back_level, label in modes:
+            ok, msg = self.submit(room_id, day, seat, start_ms, end_ms, back_level)
+            last = msg or last
+            if ok:
+                logging.info("%s成功：%s %s" % (label, seat, rng))
+                return True, label
+            logging.info("%s失败(%s)原因：%s" % (label, rng, msg))
+        return False, last
+
+    def extend_day(self, room_id, seat, day, times, block_hours=4):
+        """首约成功后，用"重新点预约、同一个座位"把后面几段依次约上，一直到 21:30。
+
+        每次从上一段的结束时刻往后接 4 小时；如果这一整段跨 14:00 被拒，
+        就切成 [起点~14:00] 再试一次，仍然按新预约提交。
+        """
+        step = int(block_hours * 3600 * 1000)
+        close_ms = time_to_ms(self.CLOSE_TIME)
+        boundary_ms = time_to_ms(self.SLOT_BOUNDARY)
+        cur = time_to_ms(times[0]) + step  # 首约已经占了 4 小时
+        fails = 0
+        secured = cur
+        while cur < close_ms and fails < 3:
+            end_ms = min(cur + step, close_ms)
+            ok, _ = self._try_block(room_id, seat, day, cur, end_ms)
+            if not ok and cur < boundary_ms < end_ms:
+                # 跨 14:00 的整段被拒时，先约到 14:00，再从 14:00 往后接
+                ok, _ = self._try_block(room_id, seat, day, cur, boundary_ms)
+                if ok:
+                    cur = boundary_ms
+                    secured = cur
+                    end_ms = min(cur + step, close_ms)
+                    ok, _ = self._try_block(room_id, seat, day, cur, end_ms)
+            if not ok:
+                fails += 1
+                logging.info("这一段约不上，跳过 %s" % self._range_text(cur, end_ms))
+                cur = end_ms
+                continue
+            fails = 0
+            cur = end_ms
+            secured = cur
+            logging.info("已锁定到 %s" % ms_to_time(secured))
+            time.sleep(self.sleep_time)
+        logging.info("最终锁定：%s %s~%s" % (seat, times[0], ms_to_time(secured)))
+        return secured
+
 
     def build_blocks(self, times, block_hours=4):
         """把 08:00~21:30 切成每块 ≤4 小时、且不跨 14:00 分界的若干块"""
@@ -250,12 +302,11 @@ class seat_engine(reserve):
         return "%s~%s" % (ms_to_time(start_ms), ms_to_time(end_ms))
 
     def reserve_day(self, room_id, seat_nums, day, times, block_hours=4):
-        """先抢第一块（4 小时），再续约到 14:00，最后 14:00 以后另起一单到闭馆"""
+        """先抢第一块（4 小时），再用同一个座位把后面几段依次约上，接到 21:30"""
         blocks = self.build_blocks(times, block_hours)
         if not blocks:
             logging.error("时间段配置有误：%s" % (times,))
             return False
-        boundary_ms = time_to_ms(self.SLOT_BOUNDARY)
 
         # 1) 首约：多座位按顺序试第一块
         booked = None
@@ -291,30 +342,7 @@ class seat_engine(reserve):
         if not booked:
             return False
 
-        # 2) 往后接：14:00 前走续约，14:00 后另起一单
-        for start_ms, end_ms in blocks[1:]:
-            rng = self._range_text(start_ms, end_ms)
-            new_order = start_ms >= boundary_ms
-            modes = [(2, "新预约")] if new_order else [(1, "续约"), (2, "新预约")]
-            done = False
-            for retry in range(1, 4):
-                for back_level, label in modes:
-                    ok, msg = self.submit(
-                        room_id, day, booked, start_ms, end_ms, back_level
-                    )
-                    if ok:
-                        logging.info("%s成功：%s %s" % (label, booked, rng))
-                        done = True
-                        break
-                    logging.info("%s失败(%s)原因：%s" % (label, rng, msg))
-                    self.last_reason = msg or self.last_reason
-                if done:
-                    break
-                if "验证码" in msg or "验证" in msg:
-                    continue
-                break
-            if not done:
-                logging.info("在 %s 停下，已保住到 %s" % (rng, booked))
-                break
-            time.sleep(self.sleep_time)
+        # 2) 往后接：同一个座位依次"重新预约"下一段 4 小时，一直接到 21:30
+        #    （跟 App 里退出选座页、再点一次预约、选同一个座位是同一个动作）
+        self.extend_day(room_id, booked, day, times, block_hours)
         return True
