@@ -31,6 +31,9 @@ class seat_engine(reserve):
         self.engine_seat_id = engine_seat_id
         self.use_ocr = use_ocr
         self._ocr = None
+        self.username = ""
+        self.password = ""
+        self.last_reason = ""  # 上一轮失败的原因，给上层判断"是否不在放号时段"
         self.base = "https://office.chaoxing.com"
         self.select_url = self.base + (
             "/front/third/apps/seatengine/select?id={}&day={}&backLevel={}"
@@ -42,7 +45,17 @@ class seat_engine(reserve):
         """登录成功后把 Host 头切回 office，父类登录走的是 passport2"""
         ok, msg = super(seat_engine, self).login(username, password)
         self.requests.headers.update({"Host": "office.chaoxing.com"})
+        if ok:
+            self.username, self.password = username, password
         return ok, msg
+
+    def _relogin(self):
+        """签名盐取不到时先怀疑登录态失效，重新登录一次再试"""
+        if not self.username:
+            return False
+        logging.info("取不到签名盐，重新登录一次")
+        ok, _ = self.login(self.username, self.password)
+        return ok
 
     def rooms(self, day):
         params = {
@@ -240,22 +253,35 @@ class seat_engine(reserve):
 
         # 1) 首约：多座位按顺序试第一块
         booked = None
-        for attempt in range(1, self.max_attempt + 1):
+        self.last_reason = ""
+        salt_fails = 0
+        attempt = 0
+        while attempt < self.max_attempt and not booked:
+            attempt += 1
+            hit_salt = False
             for seat in seat_nums:
                 logging.info(
                     "首约第 %d 次 %s %s" % (attempt, seat, self._range_text(*blocks[0]))
                 )
                 ok, msg = self.submit(room_id, day, seat, blocks[0][0], blocks[0][1], 2)
+                self.last_reason = msg or self.last_reason
                 if ok:
                     booked = seat
                     logging.info("首约成功：%s %s" % (seat, self._range_text(*blocks[0])))
                     break
                 logging.info("首约失败原因：%s" % msg)
                 if "取签名盐失败" in msg:
-                    return False
+                    # 可能只是登录态过期：先重登一次；连坏 3 次才认定不在放号时段
+                    hit_salt = True
+                    salt_fails += 1
+                    break
                 time.sleep(self.sleep_time)
             if booked:
                 break
+            if hit_salt:
+                if salt_fails > 2 or not self._relogin():
+                    return False
+                time.sleep(1)
         if not booked:
             return False
 
@@ -275,6 +301,7 @@ class seat_engine(reserve):
                         done = True
                         break
                     logging.info("%s失败(%s)原因：%s" % (label, rng, msg))
+                    self.last_reason = msg or self.last_reason
                 if done:
                     break
                 if "验证码" in msg or "验证" in msg:
