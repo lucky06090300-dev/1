@@ -199,7 +199,14 @@ def engine(users, action=False):
         end_at = "23:59:59"  # 手动触发不受 06:00~07:01 这个抢号窗口限制
         force = _flag("FORCE", False)
     else:
+        # 本地兜底任务可以额外指定更晚的开抢时刻（run_engine.bat 里的 START_AT=06:15），
+        # 避免和云端 06:00:00 同时登录同一账号
         start_at = STARTTIME
+        local_start = _env("START_AT")
+        if local_start:
+            parsed = _hhmm(local_start, "")
+            if parsed:
+                start_at = parsed + ":00"
         end_at = ENDTIME
         force = False
     logging.info(
