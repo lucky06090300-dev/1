@@ -68,14 +68,17 @@ def _seat_list(text):
 
 
 SLEEPTIME = 0.2  # 每次抢座的间隔
-ENDTIME = "07:01:00"  # 根据学校的预约座位时间+1min即可
+ENDTIME = "07:01:00"  # 旧逻辑用；engine 模式已改成按时长计（见 MAX_RUN_SECONDS）
 
 ENABLE_SLIDER = True  # 是否有滑块验证
 MAX_ATTEMPT = 5  # 每个座位最大尝试次数
 RESERVE_NEXT_DAY = False  # 预约明天而不是今天的
 ENABLE_OCR = True  # seatengine 模式：True 自动识别验证码，False 手动输入
 STARTTIME = "06:00:00"  # engine 模式：等到这个时刻才开始抢，留空则立即开始
-MAX_ROUND = 20  # engine 模式：最多抢多少轮，防止无限重试
+MAX_ROUND = 60  # engine 模式：最多抢多少轮，防止无限重试
+MAX_RUN_SECONDS = 900  # engine 模式：单次运行最多抢 15 分钟（不依赖钟点，晚启动照样抢）
+FAST_ROUNDS = 15  # 前 15 轮按 SLEEPTIME 连发抢号
+SLOW_SLEEP = 3  # 之后的轮次间隔 3 秒，避免高频打接口
 
 
 def login_and_reserve(users, usernames, passwords, action, success_list=None):
@@ -200,8 +203,13 @@ def engine(users, action=False):
         end_at = ENDTIME
         force = False
     logging.info(
-        "engine 模式启动，ENABLE_OCR: %s, ENDTIME: %s%s"
-        % (ENABLE_OCR, end_at, "（手机手动触发）" if dispatch else "")
+        "engine 模式启动，ENABLE_OCR: %s，单次最长抢 %d 分钟，最多 %d 轮%s"
+        % (
+            ENABLE_OCR,
+            MAX_RUN_SECONDS // 60,
+            MAX_ROUND,
+            "（手机手动触发）" if dispatch else "",
+        )
     )
     pending = []
     usernames, passwords = (None, None)
@@ -262,13 +270,22 @@ def engine(users, action=False):
             continue
         pending.append((s, user, seat_nums, day))
 
-    # 到了放号时间就一直重试，直到成功或超过 ENDTIME
+    # 到点开抢。这里不看"现在几点结束"，只看"从开抢算起抢了多久"：
+    # GitHub 的定时任务可能延迟很久才启动（今天就晚了 11 个多小时），
+    # 晚到也必须照样抢，绝不能登录完就收工。
     if start_at and get_current_time() < start_at:
-        logging.info("等待到 %s 开始抢座" % start_at)
+        logging.info("等待到 %s 开始抢座（当前 %s）" % (start_at, get_current_time()))
         while get_current_time() < start_at:
             time.sleep(1)
+    elif start_at:
+        logging.warning(
+            "本次启动已晚于 %s（当前 %s），不再等待，直接开始抢座"
+            % (start_at, get_current_time())
+        )
     attempt_times = 0
-    while pending and attempt_times < MAX_ROUND and get_current_time() < end_at:
+    salt_rounds = 0
+    deadline = time.monotonic() + MAX_RUN_SECONDS
+    while pending and attempt_times < MAX_ROUND and time.monotonic() < deadline:
         attempt_times += 1
         logging.info(
             "第 %d/%d 轮抢座，当前 %s" % (attempt_times, MAX_ROUND, get_current_time())
@@ -282,10 +299,25 @@ def engine(users, action=False):
             else:
                 still.append((s, user, seat_nums, day))
         pending = still
-        if pending:
-            time.sleep(SLEEPTIME)
+        if not pending:
+            break
+        reasons = [getattr(item[0], "last_reason", "") for item in pending]
+        if all("取签名盐失败" in r for r in reasons):
+            salt_rounds += 1
+            logging.warning(
+                "取不到签名盐（第 %d 次），连续 3 次就说明当前不在可预约时段"
+                % salt_rounds
+            )
+            if salt_rounds >= 3:
+                logging.info("当前不在可预约时段（20:45~次日 06:00），停止尝试")
+                break
+        else:
+            salt_rounds = 0
+        time.sleep(SLEEPTIME if attempt_times <= FAST_ROUNDS else SLOW_SLEEP)
     if pending and attempt_times >= MAX_ROUND:
         logging.info("已跑满 %d 轮仍未抢到，停止" % MAX_ROUND)
+    elif pending and time.monotonic() >= deadline:
+        logging.info("已抢满 %d 分钟仍未抢到，停止" % (MAX_RUN_SECONDS // 60))
     logging.info("engine 模式结束，未成功 %d 个" % len(pending))
 
 
