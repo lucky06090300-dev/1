@@ -126,15 +126,21 @@ class reserve:
             "t": True,
         }
         jsons = self.requests.post(url=self.login_url, params=parm)
-        obj = jsons.json()
-        if obj["status"]:
+        try:
+            obj = jsons.json()
+        except Exception:
+            # 服务器偶尔返回 HTML/空内容（风控页或网关报错），不能让它把整个任务打崩
+            logging.error(
+                "登录接口返回非 JSON 内容（HTTP %s），稍后重试" % jsons.status_code
+            )
+            return (False, "登录接口返回异常内容")
+        if obj.get("status"):
             logging.info(f"User {mask(raw_username)} login successfully")
             return (True, "")
         else:
-            logging.info(
-                f"User {mask(raw_username)} login failed. msg={obj['msg2']}"
-            )
-            return (False, obj["msg2"])
+            msg = obj.get("msg2") or obj.get("msg") or "登录失败"
+            logging.info(f"User {mask(raw_username)} login failed. msg={msg}")
+            return (False, msg)
 
     # extra: get roomid
     def roomid(self, encode):
