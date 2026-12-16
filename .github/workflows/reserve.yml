@@ -1,13 +1,16 @@
 name: auto_Reserve
 
-# 自动：北京时间周一~周五 05:11 叫醒（UTC 21:11 前一天）
-#   进机器后如果还没到 06:00，就在里面等到 06:00 再抢 —— 用"提前 49 分钟到位 + 原地等"
-#   吃掉 GitHub 定时器 5~20 分钟（实测最坏能晚 11 小时）的排队延迟；
+# 自动：北京时间周一~周五，两班保险
+#   班次1：05:45 叫醒（UTC 21:45 前一天）—— 进机器后再原地等到 06:00 开抢
+#   班次2：06:25 叫醒（UTC 22:25 前一天）—— 只做兜底，万一班次1 被 GitHub 拖晚或漏掉
+#   GitHub 免费定时器实测会晚几分钟到几小时（2026-12-16 那班晚了 12 小时），
+#   所以「提前入场 + 原地等 + 第二班兜底」是唯一能在代码层做的补偿；
 #   故意避开 :00 / :30 整点，整点是 GitHub 定时器最拥堵的时刻
 # 手动：手机 GitHub App / 浏览器 -> Actions -> auto_Reserve -> Run workflow，可临时指定座位号/时段
 on:
   schedule:
-    - cron: "11 21 * * 0,1,2,3,4"
+    - cron: "45 21 * * 0,1,2,3,4"
+    - cron: "25 22 * * 0,1,2,3,4"
   workflow_dispatch:
     inputs:
       seat_num:
@@ -35,10 +38,10 @@ on:
         required: false
         default: ""
 
-# 同一个组里只允许一个任务在跑，新的触发会取消旧的，避免两个进程同时抢同一个账号
+# 同一个组里串行排队（不取消前一个）：班次1 正在抢时，班次2 只能等它跑完再上
 concurrency:
   group: seat_reserve
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   reserve:
