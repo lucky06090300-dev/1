@@ -313,7 +313,14 @@ def engine(users, action=False):
                 break
         else:
             salt_rounds = 0
-        time.sleep(SLEEPTIME if attempt_times <= FAST_ROUNDS else SLOW_SLEEP)
+        # 前 15 轮连发抢号；之后减速，别把接口打成高频访问
+        if attempt_times <= FAST_ROUNDS:
+            nap = SLEEPTIME
+        elif attempt_times <= 30:
+            nap = SLOW_SLEEP
+        else:
+            nap = SLOW_SLEEP * 5
+        time.sleep(nap)
     if pending and attempt_times >= MAX_ROUND:
         logging.info("已跑满 %d 轮仍未抢到，停止" % MAX_ROUND)
     elif pending and time.monotonic() >= deadline:
