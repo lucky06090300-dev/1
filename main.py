@@ -67,8 +67,30 @@ def _seat_list(text):
     return nums
 
 
+def _all_seats():
+    """4 层东全房间：先 080~100（老习惯），剩下 001~112 依次补在后面"""
+    everyone = ["%03d" % i for i in range(1, ROOM_SEAT_MAX + 1)]
+    rest = [s for s in everyone if s not in PREFERRED_SEATS]
+    return list(PREFERRED_SEATS) + rest
+
+
+def _seat_slice(seats, offset, size):
+    """把座位表切成一轮 size 个、按 offset 滚动，几轮下来覆盖整张表"""
+    if len(seats) <= size:
+        return list(seats)
+    total = len(seats)
+    start = offset % total
+    return [seats[(start + i) % total] for i in range(size)]
+
+
 SLEEPTIME = 0.2  # 每次抢座的间隔
 ENDTIME = "07:01:00"  # 旧逻辑用；engine 模式已改成按时长计（见 MAX_RUN_SECONDS）
+
+# ---------- 座位范围（4 层东 12936 一区，共 112 个座位） ----------
+ROOM_SEAT_MAX = 112  # 房间容量 112，座位号 001~112
+PREFERRED_SEATS = ["%03d" % i for i in range(80, 101)]  # 先按老习惯试 080~100
+SEAT_PASS_SIZE = 30  # 每轮最多试 30 个座位，几轮滚动着把 112 个都试到（一轮全扫会把接口打爆）
+MAX_SEAT_ATTEMPT = 1  # engine 模式：每轮每个座位只提交 1 次，靠换座位+多轮提高命中率
 
 ENABLE_SLIDER = True  # 是否有滑块验证
 MAX_ATTEMPT = 5  # 每个座位最大尝试次数
@@ -261,13 +283,17 @@ def engine(users, action=False):
             continue
         day = get_date(1 if next_day else 0)
         seat_nums = user["seatNum"]
-        if type(seat_nums) == str:
+        if isinstance(seat_nums, str):
             seat_nums = [seat_nums]
+        if seat_nums and str(seat_nums[0]).strip().upper() in ("ALL", "全部", "全"):
+            # 选座范围放开到 4 层东整个房间（112 个座位），实测有效后再缩小
+            seat_nums = _all_seats()
+            logging.info("座位范围：4 层东全房间 %d 个（先试 %s）" % (len(seat_nums), "/".join(PREFERRED_SEATS[:3])))
         s = seat_engine(
             dept_id_enc=user["deptIdEnc"],
             engine_seat_id=user["seatId"],
             sleep_time=SLEEPTIME,
-            max_attempt=MAX_ATTEMPT,
+            max_attempt=MAX_SEAT_ATTEMPT,
             use_ocr=ENABLE_OCR,
         )
         s.get_login_status()
@@ -299,8 +325,15 @@ def engine(users, action=False):
         )
         still = []
         for s, user, seat_nums, day in pending:
+            # 每轮只试一段座位，并按上一轮的终点往后滚，避免一次把 112 个全提交
+            order = _seat_slice(seat_nums, (attempt_times - 1) * SEAT_PASS_SIZE, SEAT_PASS_SIZE)
+            if len(order) < len(seat_nums):
+                logging.info(
+                    "本轮座位：%s ~ %s（共 %d 个）"
+                    % (order[0], order[-1], len(order))
+                )
             if s.reserve_day(
-                room_id=user["roomid"], seat_nums=seat_nums, day=day, times=user["time"]
+                room_id=user["roomid"], seat_nums=order, day=day, times=user["time"]
             ):
                 logging.info("%s 预约成功" % mask(user["username"]))
             else:
