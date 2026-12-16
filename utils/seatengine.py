@@ -33,6 +33,7 @@ class seat_engine(reserve):
         self._ocr = None
         self.username = ""
         self.password = ""
+        self._relogged = False  # 整轮运行只允许重登一次
         self.last_reason = ""  # 上一轮失败的原因，给上层判断"是否不在放号时段"
         self.base = "https://office.chaoxing.com"
         self.select_url = self.base + (
@@ -50,11 +51,16 @@ class seat_engine(reserve):
         return ok, msg
 
     def _relogin(self):
-        """签名盐取不到时先怀疑登录态失效，重新登录一次再试"""
-        if not self.username:
+        """签名盐取不到时先怀疑登录态失效：整轮运行只重登一次，且绝不允许抛异常"""
+        if not self.username or self._relogged:
             return False
+        self._relogged = True
         logging.info("取不到签名盐，重新登录一次")
-        ok, _ = self.login(self.username, self.password)
+        try:
+            ok, _ = self.login(self.username, self.password)
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("重新登录出错：%s" % exc)
+            return False
         return ok
 
     def rooms(self, day):
@@ -279,7 +285,7 @@ class seat_engine(reserve):
             if booked:
                 break
             if hit_salt:
-                if salt_fails > 2 or not self._relogin():
+                if salt_fails >= 2 or not self._relogin():
                     return False
                 time.sleep(1)
         if not booked:
