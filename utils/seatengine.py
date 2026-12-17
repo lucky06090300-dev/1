@@ -35,6 +35,7 @@ class seat_engine(reserve):
         self.password = ""
         self._relogged = False  # 整轮运行只允许重登一次
         self.last_reason = ""  # 上一轮失败的原因，给上层判断"是否不在放号时段"
+        self.time_expired = False  # 服务端明确返回"时段已过/已截止"，再刷 112 个座位也没意义
         self.base = "https://office.chaoxing.com"
         self.select_url = self.base + (
             "/front/third/apps/seatengine/select?id={}&day={}&backLevel={}"
@@ -179,6 +180,21 @@ class seat_engine(reserve):
         return input("请输入验证码（看图输入，回车跳过）: ").strip()
 
     # ---------- 提交 ----------
+    @staticmethod
+    def _hhmm(value):
+        """submit 接口要的是 "HH:mm" 字符串（前端 time.split('-')[0]），
+        不是 getusedseatnums 用的毫秒数。内部时间运算仍用毫秒，只在提交前转换。"""
+        if isinstance(value, str):
+            return value
+        total_minute = int(value) // 60000
+        return "%02d:%02d" % (total_minute // 60, total_minute % 60)
+
+    # 服务端明确表示时间窗已关闭：继续换座位/换轮次都不会成功
+    TIME_CLOSED_HINTS = ("时间段已过", "预约截止", "超过该使用日期", "不在预约时间", "未到预约时间")
+
+    def _is_time_closed(self, msg):
+        return bool(msg) and any(h in msg for h in self.TIME_CLOSED_HINTS)
+
     def submit(self, room_id, day, seat_num, start_ms, end_ms, back_level=2):
         enc_value = self._submit_enc(room_id, day, back_level)
         if not enc_value:
@@ -187,8 +203,8 @@ class seat_engine(reserve):
         payload = {
             "roomId": int(room_id),
             "day": day,
-            "startTime": start_ms,
-            "endTime": end_ms,
+            "startTime": self._hhmm(start_ms),
+            "endTime": self._hhmm(end_ms),
             "seatNum": seat_num,
             "captcha": captcha,
             "wyToken": "",
@@ -327,6 +343,10 @@ class seat_engine(reserve):
                     logging.info("首约成功：%s %s" % (seat, self._range_text(*blocks[0])))
                     break
                 logging.info("首约失败原因：%s" % msg)
+                if self._is_time_closed(msg):
+                    self.time_expired = True
+                    logging.warning("服务端判定时间窗不可约（%s），不再换座位重试" % msg)
+                    return False
                 if "取签名盐失败" in msg:
                     # 可能只是登录态过期：先重登一次；连坏 3 次才认定不在放号时段
                     hit_salt = True
