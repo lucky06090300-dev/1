@@ -336,6 +336,11 @@ def engine(users, action=False):
                 room_id=user["roomid"], seat_nums=order, day=day, times=user["time"]
             ):
                 logging.info("%s 预约成功" % mask(user["username"]))
+            elif getattr(s, "time_expired", False):
+                logging.error(
+                    "%s 服务端判定预约时段已过或未到开放时间，本轮停止（请在放号后、时段开始前运行）"
+                    % mask(user["username"])
+                )
             else:
                 still.append((s, user, seat_nums, day))
         pending = still
