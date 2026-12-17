@@ -36,6 +36,8 @@ class seat_engine(reserve):
         self._relogged = False  # 整轮运行只允许重登一次
         self.last_reason = ""  # 上一轮失败的原因，给上层判断"是否不在放号时段"
         self.time_expired = False  # 服务端明确返回"时段已过/已截止"，再刷 112 个座位也没意义
+        self.last_data = {}  # 最近一次 submit 的 data（成功时含 seatReserve）
+        self.last_reserve_id = None
         self.base = "https://office.chaoxing.com"
         self.select_url = self.base + (
             "/front/third/apps/seatengine/select?id={}&day={}&backLevel={}"
@@ -94,8 +96,9 @@ class seat_engine(reserve):
         )
         return r.json()
 
-    def _submit_enc(self, room_id, day, back_level=2):
-        """选座页里的签名盐值，形如 md5_uid。续约走 backLevel=1（和 App 的 reReserve 一致）"""
+    def _submit_enc(self, room_id, day, back_level=1):
+        """选座页里的签名盐值，形如 md5_uid。官方选座/预约入口固定 backLevel=1
+        （index 页跳转 select 时写死 backLevel=1）；2 是其它历史入口，实测新预约用 1。"""
         url = self.select_url.format(
             room_id, day, back_level, self.engine_seat_id, self.dept_id_enc
         )
@@ -195,7 +198,7 @@ class seat_engine(reserve):
     def _is_time_closed(self, msg):
         return bool(msg) and any(h in msg for h in self.TIME_CLOSED_HINTS)
 
-    def submit(self, room_id, day, seat_num, start_ms, end_ms, back_level=2):
+    def submit(self, room_id, day, seat_num, start_ms, end_ms, back_level=1):
         enc_value = self._submit_enc(room_id, day, back_level)
         if not enc_value:
             return False, "取签名盐失败"
@@ -214,6 +217,10 @@ class seat_engine(reserve):
         params["enc"] = verify_param(payload, enc_value)
         r = self.requests.post(self.base + "/data/apps/seatengine/submit", data=params)
         result = r.json()
+        self.last_data = result.get("data") or {}
+        seat_reserve = self.last_data.get("seatReserve") if isinstance(self.last_data, dict) else None
+        if seat_reserve and seat_reserve.get("id"):
+            self.last_reserve_id = seat_reserve.get("id")
         logging.info(
             "submit -> success=%s msg=%s" % (result.get("success"), result.get("msg"))
         )
@@ -245,18 +252,16 @@ class seat_engine(reserve):
     CLOSE_TIME = "21:30"
 
     def _try_block(self, room_id, seat, day, start_ms, end_ms, renew_first=False):
-        """一段一段往后约：先试"新预约"（backLevel=2），失败再试"续约"（backLevel=1）"""
+        """约下一段。用户已实测确认：未签到也能对同一座位连续下时间段不重叠的新单，
+        官方选座/提交入口统一 backLevel=1，因此链式续段也走同一提交，不再用 2。"""
         rng = self._range_text(start_ms, end_ms)
-        modes = [(1, "续约"), (2, "新预约")] if renew_first else [(2, "新预约"), (1, "续约")]
         last = ""
-        for back_level, label in modes:
-            ok, msg = self.submit(room_id, day, seat, start_ms, end_ms, back_level)
-            last = msg or last
-            if ok:
-                logging.info("%s成功：%s %s" % (label, seat, rng))
-                return True, label
-            logging.info("%s失败(%s)原因：%s" % (label, rng, msg))
-        return False, last
+        ok, msg = self.submit(room_id, day, seat, start_ms, end_ms, 1)
+        if ok:
+            logging.info("续段成功：%s %s" % (seat, rng))
+            return True, "新预约"
+        logging.info("续段失败(%s)原因：%s" % (rng, msg))
+        return False, msg
 
     def extend_day(self, room_id, seat, day, times, block_hours=4):
         """首约成功后，用"重新点预约、同一个座位"把后面几段依次约上，一直到 21:30。
@@ -336,7 +341,7 @@ class seat_engine(reserve):
                 logging.info(
                     "首约第 %d 次 %s %s" % (attempt, seat, self._range_text(*blocks[0]))
                 )
-                ok, msg = self.submit(room_id, day, seat, blocks[0][0], blocks[0][1], 2)
+                ok, msg = self.submit(room_id, day, seat, blocks[0][0], blocks[0][1], 1)
                 self.last_reason = msg or self.last_reason
                 if ok:
                     booked = seat
