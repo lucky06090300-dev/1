@@ -305,10 +305,7 @@ def engine(users, action=False):
                 "本次参数：日期 %s，座位 %s，时段 %s~%s"
                 % (day, "/".join(user["seatNum"]), user["time"][0], user["time"][1])
             )
-        weekday_used = datetime.strptime(day, "%Y-%m-%d").strftime("%A")
-        if weekday_used not in user["daysofweek"] and not force:
-            logging.info("%s 预约日 %s 不在预约日里，跳过（周末运行请将 force 填 true）" % (mask(user["username"]), day))
-            continue
+        # 一周七天均尝试预约，不再读取 daysofweek；只由手机总开关控制启停。
         seat_nums = user["seatNum"]
         if isinstance(seat_nums, str):
             seat_nums = [seat_nums]
