@@ -1,81 +1,69 @@
-name: auto_Reserve
+name: 预约设置
 
-# 自动：北京时间周一~周五，两班保险
-#   班次1：05:45 叫醒（UTC 21:45 前一天）—— 进机器后再原地等到 06:00 开抢
-#   班次2：06:25 叫醒（UTC 22:25 前一天）—— 只做兜底，万一班次1 被 GitHub 拖晚或漏掉
-#   GitHub 免费定时器实测会晚几分钟到几小时（2026-12-16 那班晚了 12 小时），
-#   所以「提前入场 + 原地等 + 第二班兜底」是唯一能在代码层做的补偿；
-#   故意避开 :00 / :30 整点，整点是 GitHub 定时器最拥堵的时刻
-# 手动：手机 GitHub App / 浏览器 -> Actions -> auto_Reserve -> Run workflow，可临时指定座位号/时段
+# 手机上的五项设置面板：只保存设置，不立即预约。
 on:
-  schedule:
-    - cron: "45 21 * * 0,1,2,3,4"
-    - cron: "25 22 * * 0,1,2,3,4"
   workflow_dispatch:
     inputs:
-      reserve_date:
-        description: "预约日期 YYYY-MM-DD，例如 2026-12-19；留空=今天（next_day=true 时为明天）"
+      run_program:
+        description: "是否运行程序（留空=是；填 false=无限期停止，填 true=恢复）"
         required: false
         default: ""
       seat_num:
-        description: "座位号：单个填 085；多个用逗号隔开 080,085,090；留空=4层东全房间（先试 080~100，再轮完 001~112）"
+        description: "预约座位号（例如 085；多个填 080,085,090；留空=4层东全部座位）"
         required: false
         default: ""
       time_start:
-        description: "开始时间 HH:MM，留空=08:00"
+        description: "开始时间（例如 08:00；留空=08:00）"
         required: false
         default: ""
       time_end:
-        description: "结束时间 HH:MM，留空=21:30"
+        description: "结束时间（例如 21:30；留空=21:30）"
         required: false
         default: ""
       start_at:
-        description: "等到几点开抢 HH:MM（北京时间），留空=立刻开抢"
-        required: false
-        default: ""
-      next_day:
-        description: "约明天的座位（true/false），留空=约今天"
-        required: false
-        default: ""
-      force:
-        description: "忽略星期限制强行跑（true/false），留空=按配置只跑周一到周五"
+        description: "开始预约时间（例如 06:00；留空=06:00）"
         required: false
         default: ""
 
-# 同一个组里串行排队（不取消前一个）：班次1 正在抢时，班次2 只能等它跑完再上
-concurrency:
-  group: seat_reserve
-  cancel-in-progress: false
+permissions:
+  contents: write
 
 jobs:
-  reserve:
+  save_settings:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: install dependency
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y libgl1 libglib2.0-0
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: run engine
+      - name: save mobile settings
         env:
-          USERNAMES: ${{ secrets.USERNAMES }}
-          PASSWORDS: ${{ secrets.PASSWORDS }}
-          EVENT_NAME: ${{ github.event_name }}
-          RESERVE_DATE: ${{ inputs.reserve_date }}
+          RUN_PROGRAM: ${{ inputs.run_program }}
           SEAT_NUM: ${{ inputs.seat_num }}
           TIME_START: ${{ inputs.time_start }}
           TIME_END: ${{ inputs.time_end }}
           START_AT: ${{ inputs.start_at }}
-          NEXT_DAY: ${{ inputs.next_day }}
-          FORCE: ${{ inputs.force }}
-        run: python main.py -m engine --action
+        run: |
+          python - <<'PY'
+          import json, os
+          raw = os.environ.get("RUN_PROGRAM", "").strip().lower()
+          enabled = raw not in ("false", "0", "no", "off", "否", "不", "停止", "关闭")
+          settings = {
+              "enabled": enabled,
+              "seat_num": os.environ.get("SEAT_NUM", "").strip() or "ALL",
+              "time_start": os.environ.get("TIME_START", "").strip() or "08:00",
+              "time_end": os.environ.get("TIME_END", "").strip() or "21:30",
+              "start_at": os.environ.get("START_AT", "").strip() or "06:00",
+          }
+          with open(".seatbot-settings.json", "w", encoding="utf-8") as f:
+              json.dump(settings, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print("设置已保存：" + json.dumps(settings, ensure_ascii=False))
+          print("程序总开关：" + ("正常运行" if enabled else "无限期停止，直到重新开启"))
+          PY
+
+      - name: commit settings
+        run: |
+          git config user.name "seatbot-settings"
+          git config user.email "seatbot-settings@users.noreply.github.com"
+          git add .seatbot-settings.json
+          git diff --cached --quiet || git commit -m "chore: update mobile reservation settings"
+          git push
