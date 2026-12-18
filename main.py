@@ -220,14 +220,31 @@ def debug(users, action=False):
             return
 
 
+def _seatbot_settings():
+    """手机「预约设置」保存的配置；不包含账号密码。"""
+    defaults = {"enabled": True, "seat_num": "ALL", "time_start": "08:00", "time_end": "21:30", "start_at": "06:00"}
+    path = os.path.join(os.path.dirname(__file__), ".seatbot-settings.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            defaults.update({k: saved[k] for k in defaults if k in saved})
+    except (OSError, ValueError):
+        pass
+    return defaults
+
+
 def engine(users, action=False):
-    """新版 seatengine 预约：不抓 token，直接走 seatengine/submit"""
+    """按手机保存的设置预约当天座位；enabled=false 时无限期暂停。"""
     dispatch = _is_dispatch()
-    next_day = _flag("NEXT_DAY", RESERVE_NEXT_DAY) if dispatch else RESERVE_NEXT_DAY
-    day, date_specified = _target_date(_env("RESERVE_DATE") if dispatch else "", next_day)
+    settings = _seatbot_settings()
+    if settings.get("enabled") is False:
+        logging.info("手机总开关已关闭，自动预约无限期暂停；在手机设置中填 true 可恢复")
+        return
+    day = get_date(0)
     if dispatch:
-        raw_start = _env("START_AT")
-        start_at = _hhmm(raw_start, "") if raw_start else ""
+        raw_start = _env("START_AT") or str(settings.get("start_at") or "06:00")
+        start_at = _hhmm(raw_start, "06:00")
         if start_at:
             start_at = start_at + ":00"
         end_at = "23:59:59"  # 手动触发不受 06:00~07:01 这个抢号窗口限制
@@ -235,7 +252,7 @@ def engine(users, action=False):
     else:
         # 本地兜底任务可以额外指定更晚的开抢时刻（run_engine.bat 里的 START_AT=06:15），
         # 避免和云端 06:00:00 同时登录同一账号
-        start_at = STARTTIME
+        start_at = _hhmm(str(settings.get("start_at") or "06:00"), "06:00") + ":00"
         local_start = _env("START_AT")
         if local_start:
             parsed = _hhmm(local_start, "")
@@ -268,16 +285,17 @@ def engine(users, action=False):
             username = parts_u[idx].strip()
             password = parts_p[idx].strip()
             user["username"] = username  # 只为了日志能脱敏显示真实账号
-        if dispatch:
-            # 手机上填的座位号 / 时段，覆盖仓库里的默认值
-            seat_text = _env("SEAT_NUM")
+        if settings is not None:
+            # 手机保存的座位号 / 时段同时作用于自动任务；环境变量仍可临时覆盖
+            seat_text = _env("SEAT_NUM") or str(settings.get("seat_num") or "ALL")
             if seat_text:
                 nums = _seat_list(seat_text)
                 if nums:
                     user["seatNum"] = nums
                 else:
                     logging.warning("座位号 %r 解析不出来，改用默认" % seat_text)
-            t_start, t_end = _env("TIME_START"), _env("TIME_END")
+            t_start = _env("TIME_START") or str(settings.get("time_start") or "08:00")
+            t_end = _env("TIME_END") or str(settings.get("time_end") or "21:30")
             if t_start or t_end:
                 current = list(user["time"])
                 low = _hhmm(t_start, current[0]) if t_start else current[0]
