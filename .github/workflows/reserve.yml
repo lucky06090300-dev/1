@@ -13,6 +13,10 @@ on:
     - cron: "25 22 * * 0,1,2,3,4"
   workflow_dispatch:
     inputs:
+      reserve_date:
+        description: "预约日期 YYYY-MM-DD，例如 2026-12-19；留空=今天（next_day=true 时为明天）"
+        required: false
+        default: ""
       seat_num:
         description: "座位号：单个填 085；多个用逗号隔开 080,085,090；留空=4层东全房间（先试 080~100，再轮完 001~112）"
         required: false
@@ -67,6 +71,7 @@ jobs:
           USERNAMES: ${{ secrets.USERNAMES }}
           PASSWORDS: ${{ secrets.PASSWORDS }}
           EVENT_NAME: ${{ github.event_name }}
+          RESERVE_DATE: ${{ inputs.reserve_date }}
           SEAT_NUM: ${{ inputs.seat_num }}
           TIME_START: ${{ inputs.time_start }}
           TIME_END: ${{ inputs.time_end }}
