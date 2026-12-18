@@ -4,7 +4,7 @@ import argparse
 import os
 import re
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
@@ -51,6 +51,17 @@ def _hhmm(text, fallback):
     if hour > 23 or minute > 59:
         return fallback
     return "%02d:%02d" % (hour, minute)
+
+
+def _target_date(text, next_day=False):
+    """手机面板可用 YYYY-MM-DD 指定日期；留空沿用今天/明天开关。"""
+    value = (text or "").strip()
+    if value:
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d"), True
+        except ValueError:
+            logging.warning("预约日期 %r 格式不正确，应为 YYYY-MM-DD；本次按默认日期处理", value)
+    return get_date(1 if next_day else 0), False
 
 
 def _seat_list(text):
@@ -213,6 +224,7 @@ def engine(users, action=False):
     """新版 seatengine 预约：不抓 token，直接走 seatengine/submit"""
     dispatch = _is_dispatch()
     next_day = _flag("NEXT_DAY", RESERVE_NEXT_DAY) if dispatch else RESERVE_NEXT_DAY
+    day, date_specified = _target_date(_env("RESERVE_DATE") if dispatch else "", next_day)
     if dispatch:
         raw_start = _env("START_AT")
         start_at = _hhmm(raw_start, "") if raw_start else ""
@@ -272,16 +284,13 @@ def engine(users, action=False):
                 high = _hhmm(t_end, current[-1]) if t_end else current[-1]
                 user["time"] = [low, high]
             logging.info(
-                "本次参数：座位 %s，时段 %s~%s"
-                % ("/".join(user["seatNum"]), user["time"][0], user["time"][1])
+                "本次参数：日期 %s，座位 %s，时段 %s~%s"
+                % (day, "/".join(user["seatNum"]), user["time"][0], user["time"][1])
             )
-        weekday_used = (
-            now_cst() + timedelta(days=1 if next_day else 0)
-        ).strftime("%A")
+        weekday_used = datetime.strptime(day, "%Y-%m-%d").strftime("%A")
         if weekday_used not in user["daysofweek"] and not force:
-            logging.info("%s 今天不在预约日里，跳过" % mask(user["username"]))
+            logging.info("%s 预约日 %s 不在预约日里，跳过（周末运行请将 force 填 true）" % (mask(user["username"]), day))
             continue
-        day = get_date(1 if next_day else 0)
         seat_nums = user["seatNum"]
         if isinstance(seat_nums, str):
             seat_nums = [seat_nums]
