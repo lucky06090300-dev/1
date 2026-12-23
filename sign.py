@@ -226,7 +226,7 @@ def run() -> int:
     urls = qr_map()
     s = login()
 
-    if os.environ.get("SIGN_SMOKE", "0") == "1":
+    if os.environ.get("SIGN_SMOKE", "0").strip().lower() in ("1", "true", "yes"):
         # 只打开无预约 id 的官方二维码页，验证云端浏览器，不触发预约或签到。
         open_official_page(s, next(iter(urls.values())), click_sign=False, allow_empty=True)
         log("BROWSER_SMOKE_OK：云端浏览器可打开官方二维码页，未签到")
