@@ -43,7 +43,10 @@ def qr_map() -> dict[str, str]:
 
 
 def login():
-    config = load_json(ROOT / "config.json")["engine"][0]
+    config_path = ROOT / "config.json"
+    if not config_path.exists():
+        config_path = ROOT / "config.example.json"
+    config = load_json(config_path)["engine"][0]
     username = os.environ.get("USERNAMES", "").split(",")[0].strip() or config["username"]
     password = os.environ.get("PASSWORDS", "").split(",")[0].strip() or config["password"]
     s = seat_engine(
