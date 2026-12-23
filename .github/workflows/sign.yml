@@ -1,0 +1,41 @@
+name: auto_Sign
+
+# 主触发器：cron-job.org 在每段开始时间调用本工作流。
+# 不在 GitHub schedule 上重复运行，避免重复请求和浪费 Actions 分钟数。
+on:
+  workflow_dispatch:
+    inputs:
+      smoke:
+        description: "仅测试云端浏览器（true=只打开二维码页，不签到）"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: seat-sign
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - name: install dependencies
+        run: pip install -r requirements.txt playwright
+      - name: check cloud browser
+        run: google-chrome --version
+      - name: match reservations and sign in
+        env:
+          USERNAMES: ${{ secrets.USERNAMES }}
+          PASSWORDS: ${{ secrets.PASSWORDS }}
+          EVENT_NAME: ${{ github.event_name }}
+          SIGN_SMOKE: ${{ inputs.smoke }}
+          PYTHONNOUSERSITE: '1'
+        run: python sign.py
